@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>trajeval — trajectory timeline</title>
+<style>
+  :root {
+    --bg: #0e1116; --panel: #161b22; --panel2: #1c2129; --border: #2b3240;
+    --text: #d7dde6; --dim: #8b95a5; --accent: #5aa9ff; --ok: #3fb97f;
+    --warn: #e0a63a; --err: #e35d5d; --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body { background: var(--bg); color: var(--text); font: 14px/1.5 -apple-system, "Segoe UI", sans-serif; height: 100vh; display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  header h1 { font-size: 15px; font-weight: 600; }
+  header h1 span { color: var(--accent); }
+  header .spacer { flex: 1; }
+  button { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 12px; cursor: pointer; font-size: 13px; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: #1d3a5f; border-color: var(--accent); }
+  main { flex: 1; display: flex; min-height: 0; }
+  #sidebar { width: 270px; border-right: 1px solid var(--border); overflow-y: auto; background: var(--panel); flex-shrink: 0; }
+  .run-item { padding: 10px 12px; border-bottom: 1px solid var(--border); cursor: pointer; }
+  .run-item:hover { background: var(--panel2); }
+  .run-item.active { background: #1d2a3d; border-left: 3px solid var(--accent); padding-left: 9px; }
+  .run-item .rid { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+  .run-item .meta { display: flex; gap: 8px; align-items: center; margin-top: 3px; font-size: 12px; }
+  .badge { padding: 1px 7px; border-radius: 10px; font-size: 11px; font-weight: 600; }
+  .badge.score-good { background: #123524; color: var(--ok); }
+  .badge.score-mid { background: #3a2e12; color: var(--warn); }
+  .badge.score-bad { background: #3a1717; color: var(--err); }
+  .badge.fork { background: #202a3d; color: var(--accent); }
+  .badge.running { background: #202a3d; color: var(--accent); animation: pulse 1.2s infinite; }
+  @keyframes pulse { 50% { opacity: .5; } }
+  #content { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  #timeline-wrap { padding: 14px 16px 6px; border-bottom: 1px solid var(--border); }
+  #task { color: var(--dim); font-size: 13px; margin-bottom: 10px; }
+  #timeline { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 10px; }
+  .tstep { width: 26px; height: 26px; border-radius: 5px; border: 1px solid var(--border); cursor: pointer; position: relative; display: flex; align-items: center; justify-content: center; font-size: 11px; font-family: var(--mono); color: #0e1116; }
+  .tstep.model { background: #7aa7d9; }
+  .tstep.call  { background: #9a86d9; }
+  .tstep.ok    { background: #58b78a; }
+  .tstep.fail  { background: #d97a7a; }
+  .tstep.end   { background: #5e6a7d; color: var(--text); }
+  .tstep.viol::after { content: ""; position: absolute; top: -3px; right: -3px; width: 9px; height: 9px; border-radius: 50%; background: var(--err); border: 1px solid var(--bg); }
+  .tstep.past-cursor { opacity: .28; }
+  .tstep.selected { outline: 2px solid var(--accent); outline-offset: 1px; }
+  #scrub-row { display: flex; align-items: center; gap: 12px; padding-bottom: 8px; }
+  #scrub { flex: 1; accent-color: var(--accent); }
+  #scrub-label { font-family: var(--mono); font-size: 12px; color: var(--dim); min-width: 90px; }
+  #panes { flex: 1; display: flex; min-height: 0; }
+  .pane { flex: 1; overflow-y: auto; padding: 14px 16px; min-width: 0; }
+  .pane + .pane { border-left: 1px solid var(--border); max-width: 42%; }
+  .pane h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin-bottom: 10px; }
+  .ev { border: 1px solid var(--border); border-radius: 6px; margin-bottom: 8px; background: var(--panel); }
+  .ev.selected { border-color: var(--accent); }
+  .ev .head { display: flex; gap: 8px; align-items: center; padding: 6px 10px; font-family: var(--mono); font-size: 12px; cursor: pointer; }
+  .ev .seq { color: var(--dim); }
+  .ev .etype { font-weight: 700; }
+  .ev .etype.model_turn { color: #7aa7d9; } .ev .etype.tool_call { color: #a99ae0; }
+  .ev .etype.tool_result { color: var(--ok); } .ev .etype.tool_result.fail { color: var(--err); }
+  .ev .etype.run_start, .ev .etype.run_end, .ev .etype.score { color: var(--dim); }
+  .ev .summary { color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .ev pre { padding: 8px 10px; border-top: 1px solid var(--border); font-family: var(--mono); font-size: 11.5px; white-space: pre-wrap; word-break: break-word; color: var(--text); background: var(--panel2); border-radius: 0 0 6px 6px; display: none; }
+  .ev.open pre { display: block; }
+  .viol-item { border-left: 3px solid var(--err); background: var(--panel); border-radius: 4px; padding: 8px 10px; margin-bottom: 8px; font-size: 13px; cursor: pointer; }
+  .viol-item.sev-medium { border-left-color: var(--warn); }
+  .viol-item.sev-low { border-left-color: var(--dim); }
+  .viol-item .vp { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+  #scorebox { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; background: var(--panel); display: flex; align-items: baseline; gap: 14px; }
+  #scoreval { font-size: 26px; font-weight: 700; font-family: var(--mono); }
+  #empty { padding: 40px; color: var(--dim); text-align: center; }
+  select { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>traj<span>eval</span> · trajectory timeline</h1>
+  <div class="spacer"></div>
+  <select id="scenario"></select>
+  <button class="primary" id="new-run">▶ New run</button>
+  <button id="fork-btn" title="Fork at the scrubbed step and re-run">⑂ Fork at cursor</button>
+  <button id="refresh">↻</button>
+</header>
+<main>
+  <div id="sidebar"></div>
+  <div id="content">
+    <div id="timeline-wrap">
+      <div id="task"></div>
+      <div id="timeline"></div>
+      <div id="scrub-row">
+        <input type="range" id="scrub" min="0" max="0" value="0">
+        <div id="scrub-label">step –/–</div>
+      </div>
+    </div>
+    <div id="panes">
+      <div class="pane" id="events-pane"><h2>Events</h2><div id="events"></div></div>
+      <div class="pane" id="right-pane">
+        <div id="scorebox" style="display:none">
+          <div id="scoreval">–</div>
+          <div id="scoremeta" style="color:var(--dim);font-size:12px"></div>
+        </div>
+        <h2>Violations</h2><div id="violations"></div>
+      </div>
+    </div>
+  </div>
+</main>
+<script>
+const $ = (s) => document.querySelector(s);
+let runs = [], currentRun = null, events = [], cursor = null, es = null;
+
+const api = async (path, opts) => {
+  const r = await fetch(path, opts);
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+};
+
+function scoreBadge(score) {
+  if (score == null) return '';
+  const cls = score >= 0.8 ? 'score-good' : score >= 0.5 ? 'score-mid' : 'score-bad';
+  return `<span class="badge ${cls}">${score.toFixed(2)}</span>`;
+}
+
+async function loadRuns() {
+  runs = await api('/api/runs');
+  const sb = $('#sidebar');
+  sb.innerHTML = runs.map(r => `
+    <div class="run-item ${r.run_id === currentRun ? 'active' : ''}" data-id="${r.run_id}">
+      <div class="rid">${r.run_id}</div>
+      <div class="meta">
+        ${r.status === 'running' ? '<span class="badge running">running</span>'
+          : scoreBadge(r.score && r.score.score)}
+        ${r.parent_run ? `<span class="badge fork">⑂ fork @${r.fork_step}</span>` : ''}
+        <span style="color:var(--dim)">${r.scenario || ''} · ${r.events} ev</span>
+      </div>
+    </div>`).join('') || '<div id="empty">No runs yet.<br>Hit ▶ New run.</div>';
+  sb.querySelectorAll('.run-item').forEach(el =>
+    el.addEventListener('click', () => selectRun(el.dataset.id)));
+}
+
+function stopStream() { if (es) { es.close(); es = null; } }
+
+async function selectRun(id, live) {
+  stopStream();
+  currentRun = id; cursor = null; events = [];
+  document.querySelectorAll('.run-item').forEach(el =>
+    el.classList.toggle('active', el.dataset.id === id));
+  if (live) {
+    es = new EventSource(`/api/runs/${id}/stream`);
+    es.onmessage = (m) => { events.push(JSON.parse(m.data)); render(); };
+    es.addEventListener('done', () => { stopStream(); loadRuns(); });
+  } else {
+    events = await api(`/api/runs/${id}/events`);
+  }
+  render();
+}
+
+const isStep = (e) => ['model_turn','tool_call','tool_result','run_end'].includes(e.type);
+
+function summarize(e) {
+  const d = e.data;
+  switch (e.type) {
+    case 'run_start': return d.task;
+    case 'model_turn': return d.tool_calls.length
+      ? d.tool_calls.map(c => `${c.name}(${JSON.stringify(c.args)})`).join(', ')
+      : (d.text || '').slice(0, 120);
+    case 'tool_call': return `${d.name}(${JSON.stringify(d.args)})`;
+    case 'tool_result': return d.ok ? `${d.name} ✓ ${d.latency_ms}ms — ${d.result}`
+                                    : `${d.name} ✗ ${d.error}`;
+    case 'violation': return `[${d.severity}] ${d.policy}: ${d.message}`;
+    case 'score': return `score ${d.score} · ${d.violations} violations`;
+    case 'run_end': return `${d.status}${d.final_output ? ' — ' + d.final_output : ''}`;
+    default: return JSON.stringify(d).slice(0, 120);
+  }
+}
+
+function render() {
+  const run = runs.find(r => r.run_id === currentRun);
+  $('#task').textContent = run ? (run.task || '') : '';
+
+  const steps = events.filter(isStep);
+  const violAt = new Set(events.filter(e => e.type === 'violation').map(e => e.data.at_seq));
+  if (cursor === null || cursor > steps.length - 1) cursor = steps.length ? steps.length - 1 : 0;
+
+  $('#timeline').innerHTML = steps.map((e, i) => {
+    const cls = e.type === 'model_turn' ? 'model' : e.type === 'tool_call' ? 'call'
+      : e.type === 'run_end' ? 'end' : (e.data.ok ? 'ok' : 'fail');
+    const label = e.type === 'model_turn' ? 'M' : e.type === 'tool_call' ? '→'
+      : e.type === 'run_end' ? '■' : (e.data.ok ? '✓' : '✗');
+    return `<div class="tstep ${cls} ${violAt.has(e.seq) ? 'viol' : ''} ${i > cursor ? 'past-cursor' : ''} ${i === cursor ? 'selected' : ''}"
+      data-i="${i}" title="#${e.seq} ${e.type}: ${summarize(e).replace(/"/g, '&quot;')}">${label}</div>`;
+  }).join('');
+  $('#timeline').querySelectorAll('.tstep').forEach(el =>
+    el.addEventListener('click', () => { cursor = +el.dataset.i; render(); }));
+
+  const scrub = $('#scrub');
+  scrub.max = Math.max(0, steps.length - 1);
+  scrub.value = cursor;
+  $('#scrub-label').textContent = `step ${steps.length ? cursor + 1 : 0}/${steps.length}`;
+
+  const cutSeq = steps.length ? steps[cursor].seq : Infinity;
+  $('#events').innerHTML = events.filter(e => e.seq <= cutSeq || e.type === 'run_start')
+    .map(e => `
+    <div class="ev ${e.seq === cutSeq ? 'selected' : ''}" data-seq="${e.seq}">
+      <div class="head">
+        <span class="seq">#${String(e.seq).padStart(2, '0')}</span>
+        <span class="etype ${e.type} ${e.type === 'tool_result' && !e.data.ok ? 'fail' : ''}">${e.type}</span>
+        <span class="summary">${escapeHtml(summarize(e))}</span>
+      </div>
+      <pre>${escapeHtml(JSON.stringify(e.data, null, 2))}</pre>
+    </div>`).join('');
+  $('#events').querySelectorAll('.ev .head').forEach(el =>
+    el.addEventListener('click', () => el.parentElement.classList.toggle('open')));
+  const sel = $('#events .ev.selected');
+  if (sel) sel.scrollIntoView({ block: 'nearest' });
+
+  const viols = events.filter(e => e.type === 'violation');
+  $('#violations').innerHTML = viols.map(e => `
+    <div class="viol-item sev-${e.data.severity}" data-at="${e.data.at_seq}">
+      <div class="vp">${e.data.policy} · ${e.data.severity} · at #${e.data.at_seq}</div>
+      ${escapeHtml(e.data.message)}
+    </div>`).join('') || '<div style="color:var(--dim)">none 🎉</div>';
+  $('#violations').querySelectorAll('.viol-item').forEach(el =>
+    el.addEventListener('click', () => {
+      const i = steps.findIndex(s => s.seq >= +el.dataset.at);
+      if (i >= 0) { cursor = i; render(); }
+    }));
+
+  const scoreEv = events.find(e => e.type === 'score');
+  if (scoreEv) {
+    $('#scorebox').style.display = 'flex';
+    const s = scoreEv.data.score;
+    $('#scoreval').textContent = s.toFixed(2);
+    $('#scoreval').style.color = s >= 0.8 ? 'var(--ok)' : s >= 0.5 ? 'var(--warn)' : 'var(--err)';
+    $('#scoremeta').textContent = `${scoreEv.data.violations} violations · ` +
+      Object.entries(scoreEv.data.per_policy).map(([k, v]) => `${k}:${v}`).join(' ');
+  } else {
+    $('#scorebox').style.display = 'none';
+  }
+}
+
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+
+$('#scrub').addEventListener('input', (e) => { cursor = +e.target.value; render(); });
+
+$('#new-run').addEventListener('click', async () => {
+  const { run_id } = await api('/api/runs', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scenario: $('#scenario').value }),
+  });
+  await loadRuns();
+  selectRun(run_id, true);
+});
+
+$('#fork-btn').addEventListener('click', async () => {
+  if (!currentRun) return alert('Select a run first');
+  const steps = events.filter(isStep);
+  if (!steps.length) return alert('No steps to fork from');
+  const step = steps[cursor].seq;
+  const { run_id } = await api(`/api/runs/${currentRun}/fork`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ step }),
+  });
+  await loadRuns();
+  selectRun(run_id, true);
+});
+
+$('#refresh').addEventListener('click', async () => {
+  await loadRuns();
+  if (currentRun) selectRun(currentRun);
+});
+
+(async () => {
+  const scenarios = await api('/api/scenarios');
+  $('#scenario').innerHTML = scenarios.map(s =>
+    `<option value="${s.name}">${s.name}</option>`).join('');
+  await loadRuns();
+  if (runs.length) selectRun(runs[0].run_id);
+})();
+</script>
+</body>
+</html>
