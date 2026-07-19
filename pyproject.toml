@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trajeval"
+version = "0.1.0"
+description = "Streaming evaluation harness for agentic tool-loops — grade the trajectory, not just the answer"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+]
+
+[project.optional-dependencies]
+anthropic = ["anthropic>=0.60"]
+dev = ["pytest>=8", "httpx>=0.27"]
+
+[project.scripts]
+trajeval = "trajeval.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["trajeval*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
