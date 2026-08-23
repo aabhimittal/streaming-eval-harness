@@ -1,0 +1,24 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -e ".[dev]"
+      - run: python -m pytest -q
+      - name: trajectory eval gate
+        # the harness evaluating itself: the demo agents must keep their
+        # expected verdicts, and the security cases must keep failing loudly
+        run: trajeval suite --file examples/suite.json --runs-dir /tmp/trajeval-ci

@@ -11,8 +11,23 @@ Usage:
 from __future__ import annotations
 
 from ..model import ModelResponse, ToolCall
+from ..usage import Usage
 
 DEFAULT_MODEL = "claude-opus-4-8"
+
+
+def _usage_of(response) -> Usage:
+    """Reads token counts off a Messages response, tolerating SDK versions that
+    do not report cache fields."""
+    u = getattr(response, "usage", None)
+    if u is None:
+        return Usage()
+    return Usage(
+        input_tokens=getattr(u, "input_tokens", 0) or 0,
+        output_tokens=getattr(u, "output_tokens", 0) or 0,
+        cache_read_tokens=getattr(u, "cache_read_input_tokens", 0) or 0,
+        cache_write_tokens=getattr(u, "cache_creation_input_tokens", 0) or 0,
+    )
 
 
 class AnthropicModel:
@@ -89,8 +104,12 @@ class AnthropicModel:
             kwargs["system"] = self.system
         response = self.client.messages.create(**kwargs)
 
+        usage = _usage_of(response)
         if response.stop_reason == "refusal":
-            return ModelResponse(text="(model refused the request)", raw=None)
+            return ModelResponse(
+                text="(model refused the request)", raw=None,
+                usage=usage, model=self.model,
+            )
 
         text_parts: list[str] = []
         calls: list[ToolCall] = []
@@ -113,5 +132,9 @@ class AnthropicModel:
                 # pass thinking blocks back unchanged for same-model replay
                 raw_blocks.append(block.model_dump())
         return ModelResponse(
-            text="\n".join(text_parts), tool_calls=calls, raw=raw_blocks
+            text="\n".join(text_parts),
+            tool_calls=calls,
+            raw=raw_blocks,
+            usage=usage,
+            model=self.model,
         )

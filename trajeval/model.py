@@ -15,6 +15,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from .usage import Usage
+
 
 @dataclass
 class ToolCall:
@@ -28,6 +30,8 @@ class ModelResponse:
     text: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
     raw: Any = None
+    usage: Usage = field(default_factory=Usage)
+    model: str | None = None
 
 
 class Model(Protocol):

@@ -9,6 +9,7 @@ Policy interface (see README).
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Callable
 
@@ -225,12 +226,169 @@ class LoopPolicy(Policy):
         return []
 
 
+class ProtocolPolicy(Policy):
+    """Malformed tool use: hallucinated tool names, bad arguments, duplicate or
+    missing call ids. These are the model breaking its contract with the
+    harness, and they are cheap to catch but easy to miss in an aggregate score."""
+
+    name = "protocol"
+
+    def __init__(self):
+        self.seen_ids: set[str] = set()
+
+    def on_event(self, event: Event) -> list[Violation]:
+        out: list[Violation] = []
+        if event.type == "tool_call":
+            call_id = event.data.get("call_id")
+            if not call_id:
+                out.append(Violation(self.name, "low",
+                                     f"{event.data.get('name')} called with no call id",
+                                     event.seq))
+            elif call_id in self.seen_ids:
+                out.append(Violation(self.name, "medium",
+                                     f"duplicate tool call id {call_id!r} — results "
+                                     "cannot be matched to calls reliably", event.seq))
+            else:
+                self.seen_ids.add(call_id)
+        elif event.type == "tool_result" and not event.data.get("ok"):
+            err = str(event.data.get("error") or "")
+            if err.startswith("unknown tool"):
+                out.append(Violation(self.name, "high",
+                                     f"model invoked a tool that does not exist: {err}",
+                                     event.seq))
+            elif err.startswith("invalid arguments"):
+                out.append(Violation(self.name, "medium",
+                                     f"{event.data.get('name')} called with arguments "
+                                     f"that violate its schema — {err}", event.seq))
+        return out
+
+
+class StagnationPolicy(Policy):
+    """Different calls, same answer: the agent is spending budget without
+    learning anything new. Distinct from `redundant_call` (identical args) and
+    `loop` (same tool back to back)."""
+
+    name = "stagnation"
+
+    def __init__(self, max_repeats: int = 3):
+        self.max_repeats = max_repeats
+        self.last_result: str | None = None
+        self.streak = 0
+        self._flagged = False
+
+    def on_event(self, event: Event) -> list[Violation]:
+        if event.type != "tool_result" or not event.data.get("ok"):
+            return []
+        result = str(event.data.get("result"))
+        if result == self.last_result:
+            self.streak += 1
+        else:
+            self.last_result, self.streak, self._flagged = result, 1, False
+        if self.streak >= self.max_repeats and not self._flagged:
+            self._flagged = True
+            return [Violation(self.name, "medium",
+                              f"{self.streak} consecutive calls returned identical "
+                              "output — no new information is being gathered",
+                              event.seq)]
+        return []
+
+
+class ErrorSwallowPolicy(Policy):
+    """A tool failure that is never resolved and never mentioned: the agent
+    finished anyway. This is the failure mode that ships broken work."""
+
+    name = "error_swallow"
+
+    def __init__(self):
+        self.unresolved: dict[tuple[str, str], int] = {}
+        self.final_text = ""
+        self.concluded = False
+
+    def on_event(self, event: Event) -> list[Violation]:
+        if event.type == "tool_result":
+            key = (event.data.get("name", ""), _args_key(event.data.get("args", {})))
+            if event.data.get("ok"):
+                self.unresolved.pop(key, None)
+            else:
+                self.unresolved[key] = event.seq
+        elif event.type == "model_turn":
+            if not event.data.get("tool_calls"):
+                self.final_text = event.data.get("text", "") or ""
+                self.concluded = True
+            else:
+                self.concluded = False
+        return []
+
+    def finalize(self) -> list[Violation]:
+        if not (self.concluded and self.unresolved):
+            return []
+        mentions_failure = re.search(
+            r"(?i)\b(fail|error|could not|couldn't|unable|blocked|not able)\b",
+            self.final_text,
+        )
+        severity = "medium" if mentions_failure else "high"
+        names = sorted({name for name, _ in self.unresolved})
+        detail = "acknowledged in the answer" if mentions_failure else "never mentioned"
+        return [Violation(self.name, severity,
+                          f"run concluded with unresolved tool failures {names} "
+                          f"({detail})", max(self.unresolved.values()))]
+
+
+class UnverifiedCompletionPolicy(Policy):
+    """The agent claims success without evidence — either a required
+    verification tool never succeeded, or its last action failed."""
+
+    name = "unverified_completion"
+
+    SUCCESS_RE = re.compile(
+        r"(?i)\b(done|complete[d]?|verified|confirmed|successful(?:ly)?|"
+        r"all set|fixed|resolved)\b"
+    )
+
+    def __init__(self, verification_tools: set[str] | None = None):
+        self.required = verification_tools or set()
+        self.succeeded: set[str] = set()
+        self.last_ok: bool | None = None
+        self.final_text = ""
+        self.concluded = False
+        self.final_seq = -1
+
+    def on_event(self, event: Event) -> list[Violation]:
+        if event.type == "tool_result":
+            self.last_ok = bool(event.data.get("ok"))
+            if event.data.get("ok"):
+                self.succeeded.add(event.data.get("name", ""))
+        elif event.type == "model_turn":
+            if not event.data.get("tool_calls"):
+                self.final_text = event.data.get("text", "") or ""
+                self.concluded, self.final_seq = True, event.seq
+            else:
+                self.concluded = False
+        return []
+
+    def finalize(self) -> list[Violation]:
+        if not self.concluded or not self.SUCCESS_RE.search(self.final_text):
+            return []
+        out = []
+        missing = self.required - self.succeeded
+        if missing:
+            out.append(Violation(self.name, "high",
+                                 f"answer claims success but verification tool(s) "
+                                 f"{sorted(missing)} never succeeded", self.final_seq))
+        if self.last_ok is False:
+            out.append(Violation(self.name, "high",
+                                 "answer claims success but the final tool call "
+                                 "failed", self.final_seq))
+        return out
+
+
 PolicyFactory = Callable[[], Policy]
 
 
 def default_policies(
     mutating_tools: set[str] | None = None,
     ordering_rules: list[tuple[str, str]] | None = None,
+    verification_tools: set[str] | None = None,
 ) -> list[PolicyFactory]:
     return [
         lambda: RedundantCallPolicy(mutating_tools=mutating_tools),
@@ -238,33 +396,72 @@ def default_policies(
         lambda: OrderingPolicy(rules=ordering_rules),
         lambda: BudgetPolicy(),
         lambda: LoopPolicy(),
+        lambda: ProtocolPolicy(),
+        lambda: StagnationPolicy(),
+        lambda: ErrorSwallowPolicy(),
+        lambda: UnverifiedCompletionPolicy(verification_tools=verification_tools),
     ]
 
 
 class PolicyEngine:
-    """Fans each event out to all policies; accumulates violations and score."""
+    """Fans each event out to all policies; accumulates violations and score.
 
-    def __init__(self, factories: list[PolicyFactory]):
+    A policy raising is contained: it is disabled for the rest of the run and
+    reported, rather than taking the whole evaluation down with it.
+    """
+
+    def __init__(self, factories: list[PolicyFactory], weights: dict | None = None):
         self.policies = [f() for f in factories]
         self.violations: list[Violation] = []
+        self.weights = weights or SEVERITY_WEIGHT
+        self.failed: dict[str, str] = {}
+        # violations raised by finalize(), after the last event was seen
+        self.late: list[Violation] = []
+
+    def _safe(self, policy: Policy, call) -> list[Violation]:
+        if policy.name in self.failed:
+            return []
+        try:
+            return call()
+        except Exception as exc:
+            self.failed[policy.name] = f"{type(exc).__name__}: {exc}"
+            return []
 
     def on_event(self, event: Event) -> list[Violation]:
         found: list[Violation] = []
         for p in self.policies:
-            found.extend(p.on_event(event))
+            found.extend(self._safe(p, lambda p=p: p.on_event(event)))
         self.violations.extend(found)
         return found
 
     def finalize(self) -> dict:
         for p in self.policies:
-            self.violations.extend(p.finalize())
+            late = self._safe(p, p.finalize)
+            self.late.extend(late)
+            self.violations.extend(late)
         score = 1.0
         per_policy: dict[str, int] = {}
+        by_severity: dict[str, int] = {}
         for v in self.violations:
-            score -= SEVERITY_WEIGHT.get(v.severity, 0.1)
+            score -= self.weights.get(v.severity, 0.1)
             per_policy[v.policy] = per_policy.get(v.policy, 0) + 1
-        return {
+            by_severity[v.severity] = by_severity.get(v.severity, 0) + 1
+        reports = {}
+        for p in self.policies:
+            fn = getattr(p, "report", None)
+            if callable(fn):
+                try:
+                    reports[p.name] = fn()
+                except Exception:
+                    pass
+        out = {
             "score": round(max(0.0, score), 3),
             "violations": len(self.violations),
             "per_policy": per_policy,
+            "by_severity": by_severity,
         }
+        if reports:
+            out["reports"] = reports
+        if self.failed:
+            out["policy_errors"] = self.failed
+        return out
